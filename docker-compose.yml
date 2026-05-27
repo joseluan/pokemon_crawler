@@ -1,0 +1,219 @@
+# ============================================================
+# Docker Compose — Poké-Crawler com Apache Airflow
+# Serviços: webserver, scheduler, worker, postgres, redis
+# ============================================================
+
+x-airflow-common: &airflow-common
+  build:
+    context: .
+    dockerfile: Dockerfile
+  image: poke-crawler-airflow:latest
+  env_file:
+    - .env
+  environment:
+    &airflow-common-env
+    AIRFLOW__CORE__EXECUTOR: CeleryExecutor
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__RESULT_BACKEND: db+postgresql://airflow:airflow@postgres/airflow
+    AIRFLOW__CELERY__BROKER_URL: redis://:@redis:6379/0
+    AIRFLOW__CORE__FERNET_KEY: ""                        # Gerado no .env
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "true"
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__API__AUTH_BACKENDS: "airflow.api.auth.backend.basic_auth,airflow.api.auth.backend.session"
+    AIRFLOW__SCHEDULER__ENABLE_HEALTH_CHECK: "true"
+    # Concorrência global
+    AIRFLOW__CORE__MAX_ACTIVE_TASKS_PER_DAG: "3"
+    AIRFLOW__CORE__MAX_ACTIVE_RUNS_PER_DAG: "3"
+    # Logging
+    AIRFLOW__LOGGING__LOGGING_LEVEL: INFO
+    # Python path para o módulo do crawler
+    PYTHONPATH: "/opt/airflow:/opt/airflow/dags:/opt/airflow/plugins"
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+    - ./plugins:/opt/airflow/plugins
+    - ./services:/opt/airflow/services
+    - ./repositories:/opt/airflow/repositories
+    - ./crawler:/opt/airflow/crawler        # Hot-reload do código do crawler
+    - poke_data:/opt/airflow/data           # Volume persistente para JSON/SQLite
+    - poke_images:/opt/airflow/images       # Volume persistente para imagens
+  user: "${AIRFLOW_UID:-50000}:0"
+  depends_on:
+    &airflow-common-depends-on
+    redis:
+      condition: service_healthy
+    postgres:
+      condition: service_healthy
+
+services:
+
+  # ─────────────────────────────────────────────────────────
+  # Banco de dados do Airflow
+  # ─────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:15-alpine
+    container_name: poke-postgres
+    environment:
+      POSTGRES_USER: airflow
+      POSTGRES_PASSWORD: airflow
+      POSTGRES_DB: airflow
+    volumes:
+      - postgres_db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "airflow"]
+      interval: 10s
+      retries: 5
+      start_period: 5s
+    restart: always
+
+  # ─────────────────────────────────────────────────────────
+  # Broker de mensagens (Celery)
+  # ─────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: poke-redis
+    expose:
+      - 6379
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 30s
+      retries: 50
+      start_period: 30s
+    restart: always
+
+  # ─────────────────────────────────────────────────────────
+  # Airflow Web UI
+  # ─────────────────────────────────────────────────────────
+  airflow-webserver:
+    <<: *airflow-common
+    container_name: poke-webserver
+    command: webserver
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────────────────
+  # Airflow Scheduler
+  # ─────────────────────────────────────────────────────────
+  airflow-scheduler:
+    <<: *airflow-common
+    container_name: poke-scheduler
+    command: scheduler
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8974/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────────────────
+  # Airflow Celery Worker
+  # ─────────────────────────────────────────────────────────
+  airflow-worker:
+    <<: *airflow-common
+    container_name: poke-worker
+    command: celery worker
+    environment:
+      <<: *airflow-common-env
+      # Número de processos do worker Celery
+      AIRFLOW__CELERY__WORKER_CONCURRENCY: "4"
+      # Necessário para evitar "DB is locked" no SQLite (apenas para o output)
+      DUMB_INIT_SETSID: "0"
+    healthcheck:
+      test:
+        - "CMD-SHELL"
+        - 'celery --app airflow.providers.celery.executors.celery_executor.app inspect ping -d "celery@$${HOSTNAME}" -t 10'
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────────────────
+  # Flower — Monitor do Celery (opcional, porta 5555)
+  # ─────────────────────────────────────────────────────────
+  flower:
+    <<: *airflow-common
+    container_name: poke-flower
+    command: celery flower
+    ports:
+      - "5555:5555"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:5555/"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+      start_period: 30s
+    restart: always
+    depends_on:
+      <<: *airflow-common-depends-on
+      airflow-init:
+        condition: service_completed_successfully
+
+  # ─────────────────────────────────────────────────────────
+  # Inicialização do banco + criação do admin user
+  # ─────────────────────────────────────────────────────────
+  airflow-init:
+    <<: *airflow-common
+    container_name: poke-init
+    entrypoint: /bin/bash
+    command:
+      - -c
+      - |
+        mkdir -p /sources/logs /sources/dags /sources/plugins
+        chown -R "${AIRFLOW_UID}:0" /sources/{logs,dags,plugins}
+        exec /entrypoint airflow version
+    environment:
+      <<: *airflow-common-env
+      _AIRFLOW_DB_MIGRATE: "true"
+      _AIRFLOW_WWW_USER_CREATE: "true"
+      _AIRFLOW_WWW_USER_USERNAME: ${_AIRFLOW_WWW_USER_USERNAME:-admin}
+      _AIRFLOW_WWW_USER_PASSWORD: ${_AIRFLOW_WWW_USER_PASSWORD:-admin}
+      _PIP_ADDITIONAL_REQUIREMENTS: ""
+    user: "0:0"
+    volumes:
+      - .:/sources
+
+  # ─────────────────────────────────────────────────────────
+  # CLI helper (airflow commands via docker compose run)
+  # ─────────────────────────────────────────────────────────
+  airflow-cli:
+    <<: *airflow-common
+    container_name: poke-cli
+    profiles:
+      - debug
+    environment:
+      <<: *airflow-common-env
+      CONNECTION_CHECK_MAX_COUNT: "0"
+    command:
+      - bash
+      - -c
+      - airflow
+
+volumes:
+  postgres_db:
+    driver: local
+  poke_data:
+    driver: local
+  poke_images:
+    driver: local
